@@ -1,0 +1,5 @@
+N,"max f, swing>=50%","max f, swing>=60%",f*s,f*s^2,f*s^3,f*s^2/P
+3,none,none,load 10/10 · driver 40/5,load 20/20 · driver 40/5,load 20/20 · driver 40/5,load 20/20 · driver 40/5
+7,load 10/5 · driver 40/5,load 5/5 · driver 40/5,load 10/5 · driver 40/5,load 5/5 · driver 40/5,load 5/5 · driver 40/5,load 5/5 · driver 40/5
+11,load 20/5 · driver 80/5,load 10/5 · driver 40/5,load 10/5 · driver 40/5,load 10/5 · driver 40/5,load 5/5 · driver 40/5,load 5/5 · driver 40/5
+23,load 20/5 · driver 40/5,load 20/5 · driver 80/5,load 20/5 · driver 40/5,load 10/5 · driver 40/5,load 5/5 · driver 40/5,load 5/5 · driver 40/5
