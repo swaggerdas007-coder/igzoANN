@@ -317,6 +317,14 @@ def _style(ax, xl="", yl="", title=""):
     ax.tick_params(colors=INK2, labelsize=8.5, length=3)
 
 
+def _plainlog(ax):
+    from matplotlib.ticker import FuncFormatter
+    fm = FuncFormatter(lambda v, _: f"{v:g}")
+    ax.yaxis.set_major_formatter(fm)
+    ax.yaxis.set_minor_formatter(FuncFormatter(
+        lambda v, _: f"{v:g}" if f"{v:g}"[0] in "2357" else ""))
+
+
 def _fig(*a, **k):
     import matplotlib.pyplot as plt
     plt.rcParams.update({"font.family": "DejaVu Sans"})
@@ -343,7 +351,8 @@ def fig_maps(df, dc, best):
     cmap = ListedColormap(SEQ)
     edges = np.geomspace(fmin * 0.999, fmax * 1.001, len(SEQ) + 1)
     norm = BoundaryNorm(edges, cmap.N)
-    f, axs = _fig(2, 2, figsize=(15.5, 14.5))
+    f, axs = _fig(2, 2, figsize=(15.5, 15))
+    f.subplots_adjust(left=.07, right=.88, top=.91, bottom=.12, hspace=.36, wspace=.26)
     for ax, n in zip(axs.flat, NS):
         A = np.full((19, 19), np.nan)
         state = np.zeros((19, 19), dtype=int)      # 0 no-gain, 1 latched, 2 low swing, 3 ok
@@ -390,13 +399,13 @@ def fig_maps(df, dc, best):
         ax.set_xlabel("driver W/L [um/um]", color=INK2, fontsize=9)
         ax.set_ylabel("diode load W/L [um/um]", color=INK2, fontsize=9)
         nu = int(np.isfinite(A).sum())
-        ax.set_title(f"N = {n}   ·   {nu} usable sizings  ·  best: "
-                     + (f"{tag(b)}, {b.freq/1e3:.1f} kHz" if b is not None else "none"),
+        ax.set_title(f"N = {n}  ·  {nu} usable sizings\nbest: "
+                     + (f"{tag(b)}  →  {b.freq/1e3:.1f} kHz, {b.swing_pct:.0f}% swing"
+                        if b is not None else "none (no sizing oscillates)"),
                      color=INK, fontsize=10.5, loc="left", pad=8)
     sm = __import__("matplotlib.cm", fromlist=["ScalarMappable"]).ScalarMappable(norm=norm, cmap=cmap)
-    cb = f.colorbar(sm, ax=axs, shrink=.5, pad=.02, aspect=30)
-    cb.set_label("oscillation frequency [Hz]  (swing >= 50% of VDD)", color=INK2)
-    cb.ax.set_yticklabels([f"{e/1e3:.0f} kHz" for e in edges], fontsize=8, color=INK2)
+    cb = f.colorbar(sm, cax=f.add_axes([.905, .35, .013, .35]))
+    cb.set_label("frequency, sizings with swing >= 50% of VDD", color=INK2)
     cb.set_ticks(edges)
     cb.ax.set_yticklabels([f"{e/1e3:.0f} kHz" for e in edges], fontsize=8, color=INK2)
     cb.outline.set_visible(False)
@@ -407,9 +416,9 @@ def fig_maps(df, dc, best):
                             label="|A(VM)| <= 1 at DC: cannot oscillate, not simulated"),
                       Patch(facecolor=SURF, edgecolor=INK, lw=2, label="best sizing (rule in README)")],
              loc="lower center", ncol=4, frameon=False, fontsize=9,
-             bbox_to_anchor=(.45, -.01))
+             bbox_to_anchor=(.47, .02))
     f.suptitle(f"Diode-load ring oscillators at VDD = {VDD:g} V — every measured W/L of load × driver",
-               x=.07, ha="left", fontsize=13, color=INK, y=.995)
+               x=.07, ha="left", fontsize=13, color=INK, y=.975)
     _save(f, "sizing_maps.png")
 
 
@@ -429,8 +438,10 @@ def fig_tradeoff(df, best):
             ax.annotate(f"best\n{geom(b.w_load, b.l_load)} load\n{geom(b.w_drv, b.l_drv)} driver\n"
                         f"{b.freq/1e3:.1f} kHz, {b.swing_pct:.1f}%",
                         (b.swing_pct, b.freq / 1e3), xytext=(10, -8),
-                        textcoords="offset points", fontsize=8, color=INK, va="top")
+                        textcoords="offset points", fontsize=8, color=INK, va="top",
+                        bbox=dict(fc=SURF, ec="none", alpha=.85, pad=1.5), zorder=5)
         ax.set_yscale("log")
+        _plainlog(ax)
         ax.set_xlim(0, 100)
         ax.text(MIN_SWING_PCT / 2, .97, "below the\n50% bar", transform=ax.get_xaxis_transform(),
                 ha="center", va="top", fontsize=7.5, color=INK2)
@@ -487,6 +498,7 @@ def fig_vdd(vs):
             ends.append((g.vdd.iloc[-1], g[k].iloc[-1] * sc, n))
         if lg:
             ax.set_yscale("log")
+            _plainlog(ax)
         if k == "swing_pct":
             ax.axhline(MIN_SWING_PCT, color=INK2, ls=(0, (4, 3)), lw=.9)
             ax.set_ylim(0, 100)
@@ -544,6 +556,7 @@ def fig_trends(df):
                     markeredgecolor=SURF, markeredgewidth=1.5)
             _endlabel(ax, g.index[-1], g.values[-1] / 1e3, f"N={n}")
         ax.set_yscale("log")
+        _plainlog(ax)
         ax.set_xticks([5, 10, 15, 20])
         ax.set_xlim(4, 22.5)
     ax = axs[2]
