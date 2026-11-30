@@ -506,8 +506,9 @@ def fig_waveforms(w, best):
         ax.set_ylim(-.15, VDD + .35)
         ax.set_xlim(0, tu[-1])
         ax.text(tu[-1], VDD, " VDD", color=INK2, fontsize=8, va="center")
-        ax.text(.005, .9, "stage-1 output (bold) · other stages (faint)", transform=ax.transAxes,
-                fontsize=7.5, color=INK2) if n == 3 else None
+        if n == NS[0]:
+            ax.text(.005, .72, "stage-1 output (bold) · other stages (faint)",
+                    transform=ax.transAxes, fontsize=8, color=INK2)
     f.suptitle("Best sizing per ring length — steady-state waveforms at VDD = 3 V",
                x=.06, ha="left", fontsize=12.5, color=INK, y=1.0)
     f.tight_layout()
