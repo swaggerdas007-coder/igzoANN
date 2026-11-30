@@ -210,29 +210,63 @@ def tag(r):
     return f"load {geom(r.w_load, r.l_load)} · driver {geom(r.w_drv, r.l_drv)}"
 
 
-def pick_best(df):
-    """The selection rule, applied per ring length (fixed before ranking):
+FOM_TIE = 0.03            # FOMs within 3% of the top are a tie
 
-    1. it must oscillate in its fundamental mode (mode index ~1);
-    2. it must be *usable*: swing >= MIN_SWING_PCT of VDD;
-    3. among those, the highest frequency wins.
-    If no sizing of a ring length reaches MIN_SWING_PCT, rule 2 falls back to
-    the largest swing achievable, and among sizings within 2 points of it the
-    fastest wins -- flagged as `fallback` in the table.
+
+def pick_best(df):
+    """The selection rule, applied per ring length:
+
+    1. it must oscillate in its fundamental mode (mode index within 0.2 of 1);
+    2. rank on FOM = f * (swing/VDD)^2 -- speed, with lost swing penalised
+       quadratically (the swing is both the noise margin and the drive the next
+       stage / an output buffer sees);
+    3. everything within FOM_TIE of the top FOM is a tie, broken by the LOWEST
+       power. A ring scaled up 2x in every width runs at the same f for 2x the
+       power, so without this a bigger copy of the same design could win on a
+       0.01% frequency difference (it did, under a max-f rule: N = 11
+       20/5-80/5 vs 10/5-40/5, 92.55 vs 92.54 kHz, 58% vs 68% swing).
+
+    Why not "max f subject to swing >= X%": the winner then always sits right
+    on the threshold (N = 23 picked a 51%-swing ring with loop gain 1.19), and
+    the answer flips with X. The FOM answer agrees with f*s^3 and f*s^2/P for
+    N = 7, 11 and 23 (scripts/ring_diode_load.py --rules prints the table).
     """
     best = {}
     for n, g in df[df.oscillates == True].groupby("nstage"):   # noqa: E712
-        g = g[(g.mode_index - 1).abs() < 0.2]
-        ok = g[g.swing_pct >= MIN_SWING_PCT]
-        fallback = ok.empty
-        if fallback:
-            ok = g[g.swing_pct >= g.swing_pct.max() - 2.0]
-        r = ok.sort_values("freq", ascending=False).iloc[0].copy()
-        r["fallback"] = fallback
-        r["n_usable"] = 0 if fallback else len(ok)
+        g = g[(g.mode_index - 1).abs() < 0.2].copy()
+        g["fom"] = g.freq * (g.swing_pct / 100.0) ** 2
+        tied = g[g.fom >= (1 - FOM_TIE) * g.fom.max()]
+        r = tied.sort_values("power").iloc[0].copy()
+        top = g.sort_values("fom", ascending=False)
+        r["n_tied"] = len(tied)
         r["n_osc"] = len(g)
+        r["n_usable"] = int((g.swing_pct >= MIN_SWING_PCT).sum())
+        r["fallback"] = bool(r.swing_pct < MIN_SWING_PCT)
+        r["runner_up"] = next((tag(x) for x in top.itertuples()
+                               if (x.w_load, x.l_load, x.w_drv, x.l_drv)
+                               != (r.w_load, r.l_load, r.w_drv, r.l_drv)), "")
         best[int(n)] = r
     return best
+
+
+def rules_table(df):
+    """Winner under several alternative rules, to show the choice is robust."""
+    o = df[(df.oscillates == True) & ((df.mode_index - 1).abs() < .2)].copy()  # noqa: E712
+    s = o.swing_pct / 100
+    rules = {"max f, swing>=50%": np.where(s >= .5, o.freq, -1),
+             "max f, swing>=60%": np.where(s >= .6, o.freq, -1),
+             "f*s": o.freq * s, "f*s^2": o.freq * s ** 2, "f*s^3": o.freq * s ** 3,
+             "f*s^2/P": o.freq * s ** 2 / o.power}
+    rows = []
+    for n, g in o.groupby("nstage"):
+        d = {"N": n}
+        for k, v in rules.items():
+            v = pd.Series(np.asarray(v), index=o.index)[g.index]
+            d[k] = tag(g.loc[v.idxmax()]) if v.max() > 0 else "none"
+        rows.append(d)
+    t = pd.DataFrame(rows)
+    t.to_csv(os.path.join(OUT, "rule_robustness.csv"), index=False)
+    return t
 
 
 def followup():
@@ -346,8 +380,9 @@ def fig_maps(df, dc, best):
     from matplotlib.patches import Rectangle
     geoms = [geom(w, l) for w, l in MEAS]
     gi = {g: i for i, g in enumerate(geoms)}
-    use = df[(df.oscillates == True) & (df.swing_pct >= MIN_SWING_PCT)]  # noqa: E712
-    fmin, fmax = use.freq.min(), use.freq.max()
+    use = df[(df.oscillates == True) & ((df.mode_index - 1).abs() < .2)].copy()  # noqa: E712
+    use["fom"] = use.freq * (use.swing_pct / 100) ** 2
+    fmin, fmax = use.fom.min(), use.fom.max()
     cmap = ListedColormap(SEQ)
     edges = np.geomspace(fmin * 0.999, fmax * 1.001, len(SEQ) + 1)
     norm = BoundaryNorm(edges, cmap.N)
@@ -355,17 +390,14 @@ def fig_maps(df, dc, best):
     f.subplots_adjust(left=.07, right=.88, top=.91, bottom=.12, hspace=.36, wspace=.26)
     for ax, n in zip(axs.flat, NS):
         A = np.full((19, 19), np.nan)
-        state = np.zeros((19, 19), dtype=int)      # 0 no-gain, 1 latched, 2 low swing, 3 ok
+        state = np.zeros((19, 19), dtype=int)      # 0 no-gain, 1 latched, 3 oscillates
         for r in dc.itertuples():
             state[gi[geom(r.w_load, r.l_load)], gi[geom(r.w_drv, r.l_drv)]] = 0
         for r in df[df.nstage == n].itertuples():
             i, j = gi[geom(r.w_load, r.l_load)], gi[geom(r.w_drv, r.l_drv)]
             if r.oscillates == True and (abs(r.mode_index - 1) < .2):   # noqa: E712
-                if r.swing_pct >= MIN_SWING_PCT:
-                    A[i, j] = r.freq
-                    state[i, j] = 3
-                else:
-                    state[i, j] = 2
+                A[i, j] = r.freq * (r.swing_pct / 100) ** 2
+                state[i, j] = 3
             else:
                 state[i, j] = 1
         ax.set_facecolor(SURF)
@@ -399,19 +431,18 @@ def fig_maps(df, dc, best):
         ax.set_xlabel("driver W/L [um/um]", color=INK2, fontsize=9)
         ax.set_ylabel("diode load W/L [um/um]", color=INK2, fontsize=9)
         nu = int(np.isfinite(A).sum())
-        ax.set_title(f"N = {n}  ·  {nu} usable sizings\nbest: "
+        ax.set_title(f"N = {n}  ·  {nu} of 361 sizings oscillate\nbest: "
                      + (f"{tag(b)}  →  {b.freq/1e3:.1f} kHz, {b.swing_pct:.0f}% swing"
                         if b is not None else "none (no sizing oscillates)"),
                      color=INK, fontsize=10.5, loc="left", pad=8)
     sm = __import__("matplotlib.cm", fromlist=["ScalarMappable"]).ScalarMappable(norm=norm, cmap=cmap)
     cb = f.colorbar(sm, cax=f.add_axes([.905, .35, .013, .35]))
-    cb.set_label("frequency, sizings with swing >= 50% of VDD", color=INK2)
+    cb.set_label("FOM = f · (swing / VDD)²", color=INK2)
     cb.set_ticks(edges)
-    cb.ax.set_yticklabels([f"{e/1e3:.0f} kHz" for e in edges], fontsize=8, color=INK2)
+    cb.ax.set_yticklabels([f"{e/1e3:.2g} kHz" for e in edges], fontsize=8, color=INK2)
     cb.outline.set_visible(False)
     from matplotlib.patches import Patch
-    f.legend(handles=[Patch(facecolor="#d9d9d6", label="oscillates, swing < 50% of VDD"),
-                      Patch(facecolor=MUTE, label="latched (no oscillation)"),
+    f.legend(handles=[Patch(facecolor=MUTE, label="latched (no oscillation)"),
                       Patch(facecolor=SURF, hatch="////", edgecolor="#bdbdbd",
                             label="|A(VM)| <= 1 at DC: cannot oscillate, not simulated"),
                       Patch(facecolor=SURF, edgecolor=INK, lw=2, label="best sizing (rule in README)")],
@@ -429,6 +460,11 @@ def fig_tradeoff(df, best):
         g = o[o.nstage == n]
         _style(ax, "swing [% of VDD]", "frequency [kHz]" if n == 3 else "", f"N = {n}")
         ax.axvspan(0, MIN_SWING_PCT, color="#f4f4f2", zorder=0)
+        b = best.get(n)
+        if b is not None:      # iso-FOM curve through the winner: f = FOM / s^2
+            ss = np.linspace(max(b.swing_pct * .55, 5), 100, 200)
+            ax.plot(ss, b.fom / (ss / 100) ** 2 / 1e3, color=INK2, lw=1,
+                    ls=(0, (4, 3)), zorder=1)
         ax.scatter(g.swing_pct, g.freq / 1e3, s=26, color=COL[n], alpha=.55,
                    edgecolor=SURF, lw=.8, zorder=2)
         b = best.get(n)
@@ -441,13 +477,15 @@ def fig_tradeoff(df, best):
                         textcoords="offset points", fontsize=8, color=INK, va="top",
                         bbox=dict(fc=SURF, ec="none", alpha=.85, pad=1.5), zorder=5)
         ax.set_yscale("log")
+        ax.set_ylim(1.5, 600)
         _plainlog(ax)
         ax.set_xlim(0, 100)
-        ax.text(MIN_SWING_PCT / 2, .97, "below the\n50% bar", transform=ax.get_xaxis_transform(),
+        ax.text(MIN_SWING_PCT / 2, .97, "swing\n< 50% VDD", transform=ax.get_xaxis_transform(),
                 ha="center", va="top", fontsize=7.5, color=INK2)
         ax.text(.98, .03, f"{len(g)} oscillating sizings", transform=ax.transAxes,
                 ha="right", fontsize=8, color=INK2)
-    f.suptitle("Speed vs swing for every oscillating sizing (VDD = 3 V)", x=.06, ha="left",
+    f.suptitle("Speed vs swing for every oscillating sizing (VDD = 3 V)  ·  dashed: "
+               "constant FOM = f·(swing/VDD)² through the winner", x=.06, ha="left",
                fontsize=12.5, color=INK, y=1.02)
     _save(f, "speed_vs_swing.png")
 
@@ -481,6 +519,19 @@ def _endlabel(ax, x, y, s):
                 color=INK, va="center")
 
 
+def _spread_labels(f, ax, ends, gap=16):
+    """Direct end-labels 'N=..', nudged apart in display space."""
+    f.canvas.draw()
+    T, Ti = ax.transData, ax.transData.inverted()
+    pts = sorted([(T.transform((x, y))[1], x, y, n) for x, y, n in ends])
+    last = -1e9
+    for py, x, y, n in pts:
+        py = max(py, last + gap)
+        last = py
+        yy = Ti.transform((T.transform((x, y))[0], py))[1]
+        _endlabel(ax, x, yy, f"N={n}")
+
+
 def fig_vdd(vs):
     f, axs = _fig(1, 4, figsize=(18, 4.6))
     specs = [("freq", 1e-3, "frequency [kHz]", True), ("swing_pct", 1, "swing [% of VDD]", False),
@@ -502,17 +553,8 @@ def fig_vdd(vs):
         if k == "swing_pct":
             ax.axhline(MIN_SWING_PCT, color=INK2, ls=(0, (4, 3)), lw=.9)
             ax.set_ylim(0, 100)
-        # direct labels, nudged apart in display space
-        f.canvas.draw()
-        T, Ti = ax.transData, ax.transData.inverted()
-        pts = sorted([(T.transform((x, y))[1], x, y, n) for x, y, n in ends])
-        last = -1e9
-        for py, x, y, n in pts:
-            py = max(py, last + 12)
-            last = py
-            yy = Ti.transform((T.transform((x, y))[0], py))[1]
-            _endlabel(ax, x, yy, f"N={n}")
         ax.set_xlim(.8, 5.6)
+        _spread_labels(f, ax, ends)
     f.suptitle("Supply sweep of the four best sizings (each N at its own best W/L)",
                x=.05, ha="left", fontsize=12.5, color=INK, y=1.02)
     _save(f, "best_vdd_sweep.png")
@@ -541,33 +583,36 @@ def fig_summary(best):
 
 
 def fig_trends(df):
-    """Which knobs matter: best usable frequency vs load L and vs driver L."""
-    u = df[(df.oscillates == True) & (df.swing_pct >= MIN_SWING_PCT)   # noqa: E712
-           & ((df.mode_index - 1).abs() < .2)]
+    """Which knobs matter: best FOM vs load L / driver L, and swing vs ratio."""
+    u = df[(df.oscillates == True) & ((df.mode_index - 1).abs() < .2)].copy()  # noqa: E712
+    u["fom"] = u.freq * (u.swing_pct / 100) ** 2
     f, axs = _fig(1, 3, figsize=(16, 4.4))
     for ax, key, xl in ((axs[0], "l_load", "diode-load L [um]"),
                         (axs[1], "l_drv", "driver L [um]")):
-        _style(ax, xl, "best usable frequency [kHz]")
+        _style(ax, xl, "best FOM = f·(swing/VDD)² [kHz]")
+        ends = []
         for n in NS:
-            g = u[u.nstage == n].groupby(key).freq.max()
+            g = u[u.nstage == n].groupby(key).fom.max()
             if g.empty:
                 continue
             ax.plot(g.index, g.values / 1e3, "-o", color=COL[n], lw=2, ms=6,
                     markeredgecolor=SURF, markeredgewidth=1.5)
-            _endlabel(ax, g.index[-1], g.values[-1] / 1e3, f"N={n}")
+            ends.append((g.index[-1], g.values[-1] / 1e3, n))
         ax.set_yscale("log")
         _plainlog(ax)
         ax.set_xticks([5, 10, 15, 20])
         ax.set_xlim(4, 22.5)
+        _spread_labels(f, ax, ends)
     ax = axs[2]
-    _style(ax, "(W/L)driver / (W/L)load", "swing [% of VDD]")
-    o = df[(df.oscillates == True) & ((df.mode_index - 1).abs() < .2)]   # noqa: E712
+    _style(ax, "β = (W/L)driver / (W/L)load", "swing [% of VDD]")
     for n in NS:
-        g = o[o.nstage == n]
+        g = u[u.nstage == n]
         beta = (g.w_drv / g.l_drv) / (g.w_load / g.l_load)
         ax.scatter(beta, g.swing_pct, s=18, color=COL[n], alpha=.6, edgecolor=SURF, lw=.6,
                    label=f"N={n}")
     ax.set_xscale("log")
+    from matplotlib.ticker import FuncFormatter
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     ax.axhline(MIN_SWING_PCT, color=INK2, ls=(0, (4, 3)), lw=.9)
     ax.legend(frameon=False, fontsize=8.5, labelcolor=INK)
     f.suptitle("Design trends at VDD = 3 V", x=.05, ha="left", fontsize=12.5, color=INK, y=1.02)
@@ -588,17 +633,20 @@ def report():
                          vmax=b.vmax, tpd_ns=b.tpd * 1e9, power_uW=b.power * 1e6,
                          e_per_transition_pJ=b.e_per_transition * 1e12,
                          gain_vm=b.gain_vm, n_oscillating=b.n_osc, n_usable=b.n_usable,
-                         fallback=b.fallback, oob_frac=b.oob_frac))
+                         fom_kHz=b.fom / 1e3, n_tied=b.n_tied, runner_up=b.runner_up,
+                         below_50pct_swing=b.fallback, oob_frac=b.oob_frac))
     tb = pd.DataFrame(rows)
     tb.to_csv(os.path.join(OUT, "best_sizing.csv"), index=False)
     print(tb.to_string())
+    print(rules_table(df).to_string())
     # top 5 per N for the README
-    o = df[(df.oscillates == True) & (df.swing_pct >= MIN_SWING_PCT)   # noqa: E712
-           & ((df.mode_index - 1).abs() < .2)]
-    top = (o.sort_values("freq", ascending=False).groupby("nstage").head(5)
-           .sort_values(["nstage", "freq"], ascending=[True, False]))
-    top[["nstage", "w_load", "l_load", "w_drv", "l_drv", "freq", "swing_pct", "power",
-         "e_per_transition", "gain_vm"]].to_csv(os.path.join(OUT, "top5_per_N.csv"), index=False)
+    o = df[(df.oscillates == True) & ((df.mode_index - 1).abs() < .2)].copy()  # noqa: E712
+    o["fom"] = o.freq * (o.swing_pct / 100) ** 2
+    top = (o.sort_values("fom", ascending=False).groupby("nstage").head(8)
+           .sort_values(["nstage", "fom"], ascending=[True, False]))
+    top[["nstage", "w_load", "l_load", "w_drv", "l_drv", "fom", "freq", "swing_pct",
+         "power", "e_per_transition", "gain_vm"]].to_csv(
+        os.path.join(OUT, "top8_per_N.csv"), index=False)
     fig_maps(df, dc, best)
     fig_tradeoff(df, best)
     fig_summary(best)
@@ -614,8 +662,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--followup", action="store_true")
+    ap.add_argument("--rules", action="store_true")
     a = ap.parse_args()
-    if a.followup:
+    if a.rules:
+        print(rules_table(pd.read_csv(os.path.join(OUT, "ring_sweep_3V.csv"))).to_string())
+    elif a.followup:
         followup()
     elif a.report:
         report()
