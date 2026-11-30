@@ -65,6 +65,7 @@ class Sizing:
     w4: float = 160e-6     # output pull-down (gate on IN)  | pE/pD: the driver
     l: float = L_LOGIC
     cboot: float = 0.0     # F, OUT -> X bootstrap cap (pCb only)
+    # (For the 2T styles pE/pD, l1 is the length of the load device.)
     # The stage-1 load M1 is the only device whose length is worth varying: it
     # sets the static current, which is ~80% of this ring's power, and because
     # only one width is ever used for it the unreliable W-scaling at L > 5 um
@@ -94,12 +95,12 @@ def add_inverter(net, pfx, s, vin, vout, vdd="vdd", vss="gnd", kind="pCb",
     L = s.l
     if kind == "pE":
         for k in range(mult):
-            net.tft(f"{pfx}ML{k}", vdd, vout, vout, s.w1, L)   # gate = source: VGS = 0
+            net.tft(f"{pfx}ML{k}", vdd, vout, vout, s.w1, s.lload())  # gate = source: VGS = 0
             net.tft(f"{pfx}MD{k}", vout, vin, vss, s.w4, L)
         return None
     if kind == "pD":
         for k in range(mult):
-            net.tft(f"{pfx}ML{k}", vdd, vdd, vout, s.w1, L)    # gate = drain = VDD
+            net.tft(f"{pfx}ML{k}", vdd, vdd, vout, s.w1, s.lload())  # gate = drain = VDD
             net.tft(f"{pfx}MD{k}", vout, vin, vss, s.w4, L)
         return None
     x = f"{pfx}x"
